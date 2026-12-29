@@ -25,7 +25,7 @@ if ENV == "dev":
     OUTPUT_DIR_ORIGINAL = os.path.join(BASE_DIR, "test-data/output/original")
     OUTPUT_ZIP_DIR = os.path.join(BASE_DIR, "test-data/output/zip")
 elif ENV == "prod":
-    INPUT_DIR = os.path.join(BASE_DIR, "real-data/input/Photos from 2021")
+    INPUT_DIR = os.path.join(BASE_DIR, "real-data/input/")
     OUTPUT_DIR = os.path.join(BASE_DIR, "real-data/output")
     OUTPUT_DIR_ORIGINAL = os.path.join(BASE_DIR, "real-data/output/original")
     OUTPUT_ZIP_DIR = os.path.join(BASE_DIR, "real-data/output/zip")
@@ -98,7 +98,7 @@ def main():
                     shooting_date=iso_date,
                     )
 
-            elif img_file.suffix.lower() in [".mov"]:
+            elif img_file.suffix.lower() in [".mov", ".mp4"]:
                 meta = movie.get_video_metadata(img_file)
                 if(meta['Creation date']):  #撮影日時
                     dt = datetime.datetime.strptime(meta['Creation date'], "%Y-%m-%d %H:%M:%S")
