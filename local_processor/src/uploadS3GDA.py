@@ -6,12 +6,19 @@ from dotenv import load_dotenv
 import argparse
 import sys
 import hashlib
-import base64
 import util
 
 from botocore.exceptions import ClientError
 
 from botocore.config import Config
+
+from boto3.s3.transfer import TransferConfig
+# 大容量ファイルのため、マルチパートアップロードを可能にする
+transfer_config = TransferConfig(
+    multipart_threshold=64 * 1024 * 1024,  # 64 MiB超でマルチパート
+    multipart_chunksize=32 * 1024 * 1024,  # 1パート32 MiB
+    max_concurrency=2,                     # メモリ使用を抑える
+)
 
 # .envから環境変数を読み込む（infra/.env またはプロジェクトルートの.env）
 load_dotenv()
@@ -29,13 +36,12 @@ else:
     print("環境変数 ENV は prod か dev を指定してください")
     sys.exit(1)
 
-def calculate_md5(file_path):
-    """ファイルのMD5ハッシュを計算する"""
-    hash_md5 = hashlib.md5()
+def calculate_sha256(file_path):
+    digest = hashlib.sha256()
     with open(file_path, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            hash_md5.update(chunk)
-    return hash_md5.digest()
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 def verify_and_upload(user_id):
     BUCKET_NAME = BUCKET_NAME_BASE + user_id
@@ -67,66 +73,75 @@ def verify_and_upload(user_id):
         file_name = zip_path.name
         s3_key = file_name
 
-        # 1. ローカルでハッシュ計算
-        local_md5_bin = calculate_md5(zip_path)
-        local_md5_b64 = base64.b64encode(local_md5_bin).decode('utf-8')
-        local_md5_hex = hashlib.md5(open(zip_path, 'rb').read()).hexdigest()
+        local_sha256 = calculate_sha256(zip_path)
+        local_size = zip_path.stat().st_size
+        print(f"[{file_name}] Local SHA256: {local_sha256}")
+        print(f"size:[{local_size}]")
 
-        print(f"[{file_name}] Local MD5: {local_md5_hex}")
+        # print(f"[{file_name}] Local SHA256: {local_sha256}")
 
         # S3上の既存チェック
         try:
-            response = s3_client.head_object(Bucket=BUCKET_NAME, Key=s3_key)
-            s3_etag = response['ETag'].strip('"') # ETagはダブルクォートで囲まれている
-            # 通常のアップロード(Multipartでない場合)は ETag = MD5
-            if local_md5_hex == s3_etag:
-                print(f"[{file_name}] S3のETagと一致しました。スキップ: S3に既に存在します: s3://{BUCKET_NAME}/{s3_key}")
-                num_processed_files = num_processed_files + 1
-                print(f"処理済み = {num_processed_files}")
-                continue
-            else:
-                print(f"s3://{BUCKET_NAME}/{s3_key}：S3上に同一キーが存在しますがハッシュが一致しないため、別名保存します")
-                s3_key = s3_key + '(1).zip'
+            existing = s3_client.head_object(Bucket=BUCKET_NAME, Key=s3_key, ChecksumMode="ENABLED")
         except ClientError as e:
-            # 404 エラー (NotFound) であれば存在しないのでアップロードを続行
-            if e.response['Error']['Code'] != '404':
-                # 404以外（権限エラーなど）は再送すべきでないため例外を出す
-                raise e
+            if e.response["Error"]["Code"] not in ("404", "NoSuchKey", "NotFound"):
+                raise
+            existing = None
 
-        try:
-            # 2. アップロード (ContentMD5を指定することでS3側で整合性チェックが行われる)
-            with open(zip_path, "rb") as f:
-                s3_client.put_object(
-                    Bucket=BUCKET_NAME,
-                    Key=s3_key,
-                    Body=f,
-                    StorageClass=STORAGE_CLASS,
-                    ContentMD5=local_md5_b64, # これを指定するとS3が受信時にハッシュ検証してくれる
-                    Metadata={
-                        'Project': 'photolog',
-                        'Owner': 'yasu',
-                        'UploadDate': datetime.now().isoformat(),
-                        'LocalMD5': local_md5_hex,  # 独自メタデータとしても保存,
-                        'Environment': 'prod'
-                    }
-                )
-
-            # 3. 再照合 (S3のETagを取得して比較)
-            response = s3_client.head_object(Bucket=BUCKET_NAME, Key=s3_key)
-            s3_etag = response['ETag'].strip('"') # ETagはダブルクォートで囲まれている
-
-            # 通常のアップロード(Multipartでない場合)は ETag = MD5
-            if local_md5_hex == s3_etag:
-                print(f"[{file_name}] 検証成功: S3のETagと一致しました。")
+        if existing is not None:
+            saved_sha256 = existing.get("Metadata", {}).get("source-sha256")
+            if (
+                existing["ContentLength"] == local_size
+                and saved_sha256 == local_sha256
+                and existing.get("ChecksumSHA256")
+            ):
+                print(f"確認済みのためスキップ: {s3_key}")
             else:
-                msg = f"[{file_name}] 警告: ハッシュが一致しません！ (S3 ETag: {s3_etag})"
+                msg = f"既存キーあり・同一性を確認できないためスキップ: {s3_key}"
                 print(msg)
                 util.output_error_log(ZIP_DIR, msg)
+                raise RuntimeError(msg)
+            continue
+
+        try:
+            # 2. アップロード (マルチパートアップロードを許可)
+            s3_client.upload_file(
+                str(zip_path),
+                BUCKET_NAME,
+                s3_key,
+                ExtraArgs={
+                    "ChecksumAlgorithm": "SHA256",
+                    "StorageClass": STORAGE_CLASS,
+                    "Metadata": {
+                        "Project": "photolog",
+                        "Owner": "yasu",
+                        "UploadDate": datetime.now().isoformat(),
+                        "source-sha256": local_sha256,
+                        "Environment": "prod",
+                    },
+                },
+                Config=transfer_config,
+            )
+            # 3. アップロード後の確認
+            uploaded = s3_client.head_object(
+                Bucket=BUCKET_NAME,
+                Key=s3_key,
+                ChecksumMode="ENABLED",
+            )
+            if (
+                uploaded["ContentLength"] != local_size
+                or uploaded.get("Metadata", {}).get("source-sha256") != local_sha256
+                or not uploaded.get("ChecksumSHA256")
+            ):
+                msg = f"S3アップロード後の確認に失敗: {s3_key}"
+                util.output_error_log(ZIP_DIR, msg)
+                raise RuntimeError(msg)
             
         except Exception as e:
             msg = f"アップロードもしくは照合失敗: {str(e)}"
             print(f"[{file_name}] {msg}")
             util.output_error_log(ZIP_DIR, msg)
+            raise RuntimeError(msg)
 
         num_processed_files = num_processed_files + 1
         print(f"処理済み = {num_processed_files}")
